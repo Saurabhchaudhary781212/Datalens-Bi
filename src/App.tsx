@@ -51,6 +51,7 @@ import {
   downloadHtmlReport,
   downloadPdfReport,
 } from "./utils/exportReport";
+import { safeFetchJson } from "./utils/safeFetch";
 import { FilterPanel } from "./components/FilterPanel";
 import { ChartsGrid } from "./components/ChartsGrid";
 import { DataTableExplorer } from "./components/DataTableExplorer";
@@ -393,33 +394,42 @@ export default function App() {
         filteredRows,
         dataset.schema.columnAliases
       );
-      const response = await fetch("/api/ai/query", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          datasetId: hasActiveFilters ? undefined : dataset.id,
-          rows: hasActiveFilters ? filteredRows : undefined,
-          schema: schemaForQuery,
-          question: q,
-          preferredLanguage,
-        }),
-      });
-
-      let payload = await response.json();
-      if (response.status === 409 && payload?.code === "DATASET_CACHE_MISS") {
-        await syncDatasetToServer(dataset);
-        const retryRes = await fetch("/api/ai/query", {
+      const firstAttempt = await safeFetchJson<Record<string, any>>(
+        "/api/ai/query",
+        {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            rows: filteredRows,
+            datasetId: hasActiveFilters ? undefined : dataset.id,
+            rows: hasActiveFilters ? filteredRows : undefined,
             schema: schemaForQuery,
             question: q,
             preferredLanguage,
           }),
-        });
-        payload = await retryRes.json();
-        if (!retryRes.ok) {
+        }
+      );
+
+      let response = firstAttempt.res;
+      let payload = firstAttempt.payload;
+
+      if (response.status === 409 && payload?.code === "DATASET_CACHE_MISS") {
+        await syncDatasetToServer(dataset);
+        const retryAttempt = await safeFetchJson<Record<string, any>>(
+          "/api/ai/query",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              rows: filteredRows,
+              schema: schemaForQuery,
+              question: q,
+              preferredLanguage,
+            }),
+          }
+        );
+        response = retryAttempt.res;
+        payload = retryAttempt.payload;
+        if (!response.ok) {
           throw new Error(payload?.error || "Failed to execute AI query.");
         }
       } else if (!response.ok) {
@@ -526,17 +536,41 @@ export default function App() {
         filteredRows,
         dataset.schema.columnAliases
       );
-      const res = await fetch("/api/sql/execute", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          datasetId: hasActiveFilters ? undefined : dataset.id,
-          rows: hasActiveFilters ? filteredRows : undefined,
-          schema: schemaForQuery,
-          sql: sqlText,
-        }),
-      });
-      const payload = await res.json();
+      const firstSql = await safeFetchJson<Record<string, any>>(
+        "/api/sql/execute",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            datasetId: hasActiveFilters ? undefined : dataset.id,
+            rows: hasActiveFilters ? filteredRows : undefined,
+            schema: schemaForQuery,
+            sql: sqlText,
+          }),
+        }
+      );
+
+      let res = firstSql.res;
+      let payload = firstSql.payload;
+
+      if (res.status === 409 && payload?.code === "DATASET_CACHE_MISS") {
+        await syncDatasetToServer(dataset);
+        const retrySql = await safeFetchJson<Record<string, any>>(
+          "/api/sql/execute",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              rows: filteredRows,
+              schema: schemaForQuery,
+              sql: sqlText,
+            }),
+          }
+        );
+        res = retrySql.res;
+        payload = retrySql.payload;
+      }
+
       if (!res.ok) {
         throw new Error(payload?.error || "SQL execution error.");
       }
@@ -584,19 +618,21 @@ export default function App() {
         targetRows,
         dataset.schema.columnAliases
       );
-      const res = await fetch("/api/ai/explain", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          schema: schemaForExplain,
-          sampleRows: targetRows.slice(0, 40),
-          totalRowCount: targetRows.length,
-          question: customQuestion || activeQuestion,
-          sql: activeSql,
-          preferredLanguage,
-        }),
-      });
-      const payload = await res.json();
+      const { res, payload } = await safeFetchJson<Record<string, any>>(
+        "/api/ai/explain",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            schema: schemaForExplain,
+            sampleRows: targetRows.slice(0, 40),
+            totalRowCount: targetRows.length,
+            question: customQuestion || activeQuestion,
+            sql: activeSql,
+            preferredLanguage,
+          }),
+        }
+      );
       if (!res.ok) {
         throw new Error(payload?.error || "Unable to generate AI summary.");
       }
@@ -1265,19 +1301,32 @@ export default function App() {
               {(queryError || queryBlockedReason) && (
                 <div
                   role="alert"
-                  className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50/90 dark:bg-amber-950/40 p-4 flex items-start gap-3 text-sm text-amber-900 dark:text-amber-200"
+                  className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50/90 dark:bg-amber-950/40 p-4 flex items-start justify-between gap-3 text-sm text-amber-900 dark:text-amber-200"
                 >
-                  <AlertCircle className="w-4 h-4 mt-0.5 shrink-0 text-amber-600 dark:text-amber-400" />
-                  <div>
-                    <div className="font-semibold">
-                      {queryBlockedReason
-                        ? "Question outside dataset columns"
-                        : "Unable to complete request"}
+                  <div className="flex items-start gap-3">
+                    <AlertCircle className="w-4 h-4 mt-0.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                    <div>
+                      <div className="font-semibold">
+                        {queryBlockedReason
+                          ? "Question outside dataset columns"
+                          : "Unable to complete request"}
+                      </div>
+                      <p className="text-xs mt-1 leading-relaxed">
+                        {queryBlockedReason || queryError}
+                      </p>
                     </div>
-                    <p className="text-xs mt-1 leading-relaxed">
-                      {queryBlockedReason || queryError}
-                    </p>
                   </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQueryError(null);
+                      setQueryBlockedReason(null);
+                    }}
+                    className="p-1 text-amber-700 dark:text-amber-300 hover:opacity-75 cursor-pointer shrink-0"
+                    aria-label="Dismiss alert"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
                 </div>
               )}
 

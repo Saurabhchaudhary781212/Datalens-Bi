@@ -10,6 +10,7 @@ import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 
 const PORT = Number(process.env.PORT || 3000);
 const GEMINI_MODEL = "gemini-4-hydrogen";
+const GEMINI_LITE_MODEL = "gemini-3.1-flash-lite";
 
 const FORBIDDEN_SQL_KEYWORDS = [
   "drop",
@@ -233,6 +234,38 @@ function buildSchemaPromptBlock(schema: DatasetSchema): string {
   );
 }
 
+function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  label = "AI request"
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`AI_TIMEOUT: ${label} exceeded ${ms}ms`));
+    }, ms);
+    promise
+      .then((val) => {
+        clearTimeout(timer);
+        resolve(val);
+      })
+      .catch((err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+  });
+}
+
+function isQuotaOrBusyError(err: unknown): boolean {
+  const rawMessage = err instanceof Error ? err.message : String(err);
+  return (
+    rawMessage.includes("RESOURCE_EXHAUSTED") ||
+    rawMessage.includes("429") ||
+    rawMessage.includes("UNAVAILABLE") ||
+    rawMessage.includes("503") ||
+    rawMessage.includes("high demand")
+  );
+}
+
 function parseAiError(err: unknown): { status: number; message: string } {
   const rawMessage = err instanceof Error ? err.message : String(err);
   if (
@@ -243,17 +276,18 @@ function parseAiError(err: unknown): { status: number; message: string } {
     return {
       status: 400,
       message:
-        "Gemini API key is missing or invalid. Please configure a valid key in Settings > Secrets.",
+        "Gemini API key is missing or invalid. Please select a valid key in Settings > Secrets.",
     };
   }
   if (rawMessage.includes("RESOURCE_EXHAUSTED") || rawMessage.includes("429")) {
     return {
       status: 429,
       message:
-        "Gemini API quota limit reached. Please wait a moment or check your billing/quota in Settings > Secrets.",
+        "Gemini API quota limit reached. Upgrade or select a billing-enabled API key in Settings > Secrets to increase your quota.",
     };
   }
   if (
+    rawMessage.includes("AI_TIMEOUT") ||
     rawMessage.includes("UNAVAILABLE") ||
     rawMessage.includes("503") ||
     rawMessage.includes("high demand")
@@ -278,12 +312,7 @@ async function generateSqlWithGemini(
   const ai = getGeminiClient();
   const schemaJson = buildSchemaPromptBlock(schema);
 
-  const response = await ai.models.generateContent({
-    model: GEMINI_MODEL,
-    contents: `Dataset Schema and Sample:\n${schemaJson}\n\nPreferred output language setting: ${preferredLanguage}\n\nUser Question (may be in English or any other language):\n${question}`,
-    config: {
-      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      systemInstruction: `You are a multilingual Business Intelligence SQL & Analytics translator for non-technical users.
+  const systemInstruction = `You are a multilingual Business Intelligence SQL & Analytics translator for non-technical users.
 Convert the user's natural-language question (which may be in English, Hindi, Hinglish, Spanish, French, German, Arabic, Japanese, or any other language) into a valid SQLite SELECT query on the table "dataframe".
 
 Strict Rules:
@@ -296,44 +325,68 @@ Strict Rules:
 7. Do NOT nest aggregate functions like AVG(COUNT(*)).
 8. Always limit unaggregated row queries to at most 500 rows (LIMIT 500).
 9. Set "isRelevant" to false ONLY if the user's request is completely unrelated gibberish or clearly asks about concepts absent from the dataset and cannot be mapped to any column or overall summary.
-10. Write "plainIntent" and "unrelatedReason" in the same language as the user's question (or in Preferred output language if specified and not "Auto").`,
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          isRelevant: {
-            type: Type.BOOLEAN,
-            description:
-              "True if the question relates to the dataset or asks for a general dashboard/summary.",
-          },
-          unrelatedReason: {
-            type: Type.STRING,
-            description:
-              "If isRelevant is false, a polite 1-sentence explanation in the user's language listing available columns.",
-          },
-          sql: {
-            type: Type.STRING,
-            description: "Valid SQLite SELECT or WITH query on table dataframe.",
-          },
-          queryType: {
-            type: Type.STRING,
-            description:
-              "One of: dashboard, compare, top, average, trend, table.",
-          },
-          detectedLanguage: {
-            type: Type.STRING,
-            description: "Detected language of the user's question (e.g., English, Hindi, Spanish).",
-          },
-          plainIntent: {
-            type: Type.STRING,
-            description:
-              "A simple 1-sentence plain-language description of what this query shows, for non-technical users, in the response language.",
-          },
-        },
-        required: ["isRelevant", "sql", "queryType", "detectedLanguage", "plainIntent"],
+10. Write "plainIntent" and "unrelatedReason" in the same language as the user's question (or in Preferred output language if specified and not "Auto").`;
+
+  const responseSchema = {
+    type: Type.OBJECT,
+    properties: {
+      isRelevant: {
+        type: Type.BOOLEAN,
+        description:
+          "True if the question relates to the dataset or asks for a general dashboard/summary.",
+      },
+      unrelatedReason: {
+        type: Type.STRING,
+        description:
+          "If isRelevant is false, a polite 1-sentence explanation in the user's language listing available columns.",
+      },
+      sql: {
+        type: Type.STRING,
+        description: "Valid SQLite SELECT or WITH query on table dataframe.",
+      },
+      queryType: {
+        type: Type.STRING,
+        description: "One of: dashboard, compare, top, average, trend, table.",
+      },
+      detectedLanguage: {
+        type: Type.STRING,
+        description: "Detected language of the user's question (e.g., English, Hindi, Spanish).",
+      },
+      plainIntent: {
+        type: Type.STRING,
+        description:
+          "A simple 1-sentence plain-language description of what this query shows, for non-technical users, in the response language.",
       },
     },
-  });
+    required: ["isRelevant", "sql", "queryType", "detectedLanguage", "plainIntent"],
+  };
+
+  const contents = `Dataset Schema and Sample:\n${schemaJson}\n\nPreferred output language setting: ${preferredLanguage}\n\nUser Question (may be in English or any other language):\n${question}`;
+
+  let response;
+  try {
+    response = await ai.models.generateContent({
+      model: GEMINI_MODEL,
+      contents,
+      config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        systemInstruction,
+        responseMimeType: "application/json",
+        responseSchema,
+      },
+    });
+  } catch (err) {
+    if (!isQuotaOrBusyError(err)) throw err;
+    response = await ai.models.generateContent({
+      model: GEMINI_LITE_MODEL,
+      contents,
+      config: {
+        systemInstruction,
+        responseMimeType: "application/json",
+        responseSchema,
+      },
+    });
+  }
 
   const rawText = (response.text ?? "{}").trim();
   return JSON.parse(rawText) as {
@@ -391,57 +444,77 @@ async function generateInsightsWithGemini(params: {
   const ai = getGeminiClient();
   const previewRows = params.resultRows.slice(0, 40);
 
-  const response = await ai.models.generateContent({
-    model: GEMINI_MODEL,
-    contents: `User Question: ${params.question || "Dataset Dashboard Overview"}
+  const contents = `User Question: ${params.question || "Dataset Dashboard Overview"}
 Executed SQL: ${params.sql}
 Total Rows Returned: ${params.totalRowCount}
 Columns: ${JSON.stringify(params.schema.columns)}
 Sample Result Rows (up to 40):
 ${JSON.stringify(previewRows)}
 
-Target Response Language: ${params.targetLanguage}`,
-    config: {
-      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      systemInstruction: `You are a friendly Business Intelligence Analyst explaining data findings to a non-technical user who does not know SQL.
+Target Response Language: ${params.targetLanguage}`;
+
+  const systemInstruction = `You are a friendly Business Intelligence Analyst explaining data findings to a non-technical user who does not know SQL.
 Write ALL text fields in the Target Response Language (if Target Response Language is "Auto", match the language of User Question; default to English if User Question is empty).
 Keep numbers accurate and strictly grounded in the Sample Result Rows and Total Rows Returned. Never invent numbers not supported by the data.
-Keep explanations clear, jargon-free, and concise.`,
-      responseMimeType: "application/json",
-      responseSchema: {
+Keep explanations clear, jargon-free, and concise.`;
+
+  const responseSchema = {
+    type: Type.OBJECT,
+    properties: {
+      overallSummary: {
+        type: Type.STRING,
+        description:
+          "2-3 clear sentences summarizing the key takeaway from the query results in plain language.",
+      },
+      trendInsights: {
+        type: Type.ARRAY,
+        items: { type: Type.STRING },
+        description: "3 to 4 short bullet-point insights with concrete numbers from the data.",
+      },
+      followUpQuestions: {
+        type: Type.ARRAY,
+        items: { type: Type.STRING },
+        description:
+          "3 concise follow-up questions the user could ask next about this dataset in the Target Response Language.",
+      },
+      chartNotes: {
         type: Type.OBJECT,
         properties: {
-          overallSummary: {
-            type: Type.STRING,
-            description:
-              "2-3 clear sentences summarizing the key takeaway from the query results in plain language.",
-          },
-          trendInsights: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
-            description: "3 to 4 short bullet-point insights with concrete numbers from the data.",
-          },
-          followUpQuestions: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
-            description:
-              "3 concise follow-up questions the user could ask next about this dataset in the Target Response Language.",
-          },
-          chartNotes: {
-            type: Type.OBJECT,
-            properties: {
-              bar: { type: Type.STRING },
-              line: { type: Type.STRING },
-              pie: { type: Type.STRING },
-              scatter: { type: Type.STRING },
-            },
-            required: ["bar", "line", "pie", "scatter"],
-          },
+          bar: { type: Type.STRING },
+          line: { type: Type.STRING },
+          pie: { type: Type.STRING },
+          scatter: { type: Type.STRING },
         },
-        required: ["overallSummary", "trendInsights", "followUpQuestions", "chartNotes"],
+        required: ["bar", "line", "pie", "scatter"],
       },
     },
-  });
+    required: ["overallSummary", "trendInsights", "followUpQuestions", "chartNotes"],
+  };
+
+  let response;
+  try {
+    response = await ai.models.generateContent({
+      model: GEMINI_MODEL,
+      contents,
+      config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        systemInstruction,
+        responseMimeType: "application/json",
+        responseSchema,
+      },
+    });
+  } catch (err) {
+    if (!isQuotaOrBusyError(err)) throw err;
+    response = await ai.models.generateContent({
+      model: GEMINI_LITE_MODEL,
+      contents,
+      config: {
+        systemInstruction,
+        responseMimeType: "application/json",
+        responseSchema,
+      },
+    });
+  }
 
   const rawText = (response.text ?? "{}").trim();
   return JSON.parse(rawText) as {
@@ -768,10 +841,14 @@ function buildDeterministicFallbackSql(
 
       const aiStart = Date.now();
       try {
-        generated = await generateSqlWithGemini(
-          question.trim(),
-          schema,
-          preferredLanguage
+        generated = await withTimeout(
+          generateSqlWithGemini(
+            question.trim(),
+            schema,
+            preferredLanguage
+          ),
+          14000,
+          "SQL generation"
         );
         aiSqlMs = Date.now() - aiStart;
       } catch (aiErr) {
@@ -780,8 +857,8 @@ function buildDeterministicFallbackSql(
           usedQuotaFallback = true;
           fallbackNotice =
             parsedErr.status === 503
-              ? "Gemini AI is temporarily busy — analyzed using the built-in local SQL engine."
-              : "Gemini API quota limit reached — analyzed using the built-in local SQL engine.";
+              ? "Gemini AI is temporarily busy — your query ran on the built-in local SQL engine."
+              : "Gemini API quota limit reached — your query ran on the built-in local SQL engine. Select a billing-enabled API key in Settings > Secrets for higher quota.";
           const localPlan = buildDeterministicFallbackSql(question.trim(), schema);
           generated = {
             isRelevant: true,
@@ -830,21 +907,38 @@ function buildDeterministicFallbackSql(
             sql
           );
         } else {
-          const errMsg = sqlErr instanceof Error ? sqlErr.message : String(sqlErr);
-          const repairedSql = await repairSqlWithGemini(
-            question.trim(),
-            schema,
-            sql,
-            errMsg
-          );
-          sql = repairedSql;
-          querySource = "repaired";
-          execOut = await executeSqliteQuery(
-            activeRows,
-            schema.columns,
-            schema.numeric,
-            repairedSql
-          );
+          try {
+            const errMsg = sqlErr instanceof Error ? sqlErr.message : String(sqlErr);
+            const repairedSql = await withTimeout(
+              repairSqlWithGemini(
+                question.trim(),
+                schema,
+                sql,
+                errMsg
+              ),
+              10000,
+              "SQL repair"
+            );
+            sql = repairedSql;
+            querySource = "repaired";
+            execOut = await executeSqliteQuery(
+              activeRows,
+              schema.columns,
+              schema.numeric,
+              repairedSql
+            );
+          } catch {
+            usedQuotaFallback = true;
+            const localPlan = buildDeterministicFallbackSql(question.trim(), schema);
+            sql = localPlan.sql;
+            querySource = "local_sql";
+            execOut = await executeSqliteQuery(
+              activeRows,
+              schema.columns,
+              schema.numeric,
+              sql
+            );
+          }
         }
       }
       const sqlExecMs = Date.now() - sqlStart;
@@ -857,14 +951,18 @@ function buildDeterministicFallbackSql(
       let insights = null;
       if (!usedQuotaFallback) {
         try {
-          insights = await generateInsightsWithGemini({
-            question: question.trim(),
-            sql,
-            resultRows: execOut.resultRows,
-            totalRowCount: execOut.resultRows.length,
-            schema,
-            targetLanguage: targetLang,
-          });
+          insights = await withTimeout(
+            generateInsightsWithGemini({
+              question: question.trim(),
+              sql,
+              resultRows: execOut.resultRows,
+              totalRowCount: execOut.resultRows.length,
+              schema,
+              targetLanguage: targetLang,
+            }),
+            10000,
+            "Insights generation"
+          );
         } catch {
           insights = null;
         }
@@ -1025,14 +1123,18 @@ function buildDeterministicFallbackSql(
       }
 
       const targetLang = preferredLanguage === "Auto" ? "English" : preferredLanguage;
-      const insights = await generateInsightsWithGemini({
-        question,
-        sql,
-        resultRows: sampleRows,
-        totalRowCount: totalRowCount ?? sampleRows.length,
-        schema,
-        targetLanguage: targetLang,
-      });
+      const insights = await withTimeout(
+        generateInsightsWithGemini({
+          question,
+          sql,
+          resultRows: sampleRows,
+          totalRowCount: totalRowCount ?? sampleRows.length,
+          schema,
+          targetLanguage: targetLang,
+        }),
+        14000,
+        "AI explanation"
+      );
 
       res.json({ insights });
     } catch (err) {
@@ -1061,11 +1163,37 @@ function buildDeterministicFallbackSql(
     res.download(target, "DataLens_BI_Presentation_10_Slides.pptx");
   });
 
+  app.get("/api/health", (_req: Request, res: Response) => {
+    res.json({ ok: true, timestamp: Date.now() });
+  });
+
+  app.use("/api", (_req: Request, res: Response) => {
+    res.status(404).json({ error: "API endpoint not found." });
+  });
+
+  // Ensure JSON/body errors on API requests never return HTML pages
+  app.use(
+    (
+      err: Error,
+      req: Request,
+      res: Response,
+      next: (err?: unknown) => void
+    ) => {
+      if (req.path.startsWith("/api/")) {
+        res.status(400).json({
+          error: err?.message || "Malformed API request payload.",
+        });
+        return;
+      }
+      next(err);
+    }
+  );
+
   // Production static vs Vite dev middleware
   if (process.env.NODE_ENV === "production") {
     const distDir = path.resolve(process.cwd(), "dist");
     app.use(express.static(distDir));
-    app.get("/{*path}", (_req: Request, res: Response) => {
+    app.get("*", (_req: Request, res: Response) => {
       res.sendFile(path.join(distDir, "index.html"));
     });
   } else {

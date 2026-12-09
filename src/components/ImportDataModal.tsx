@@ -19,6 +19,7 @@ import {
   parseWorkbookArrayBuffer,
 } from "../utils/datasetParser";
 import { formatTitle } from "../utils/chartBuilder";
+import { safeFetchJson } from "../utils/safeFetch";
 
 type ImportTab = "file" | "paste" | "url";
 type ImportBehavior = "replace" | "append";
@@ -157,12 +158,16 @@ export const ImportDataModal: React.FC<ImportDataModalProps> = ({
     const { fetchUrl, displayName } = normalizeRemoteImportUrl(urlInput);
     setIsLoading(true);
     try {
-      const res = await fetch("/api/dataset/fetch-url", {
+      const { res, payload } = await safeFetchJson<{
+        kind?: "binary" | "text";
+        base64?: string;
+        text?: string;
+        error?: string;
+      }>("/api/dataset/fetch-url", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ url: fetchUrl }),
       });
-      const payload = await res.json();
       if (!res.ok) {
         throw new Error(payload?.error || "Failed to fetch remote dataset.");
       }

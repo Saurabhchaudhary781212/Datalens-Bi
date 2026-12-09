@@ -17,6 +17,7 @@ import {
 import { AnimatePresence, motion } from "motion/react";
 import type { DatasetSchema, QueryTimings } from "../types/bi";
 import { formatTitle } from "../utils/chartBuilder";
+import { safeFetchJson } from "../utils/safeFetch";
 
 interface SpeechRecognitionInstance {
   lang: string;
@@ -104,7 +105,7 @@ export const CommandPromptBox: React.FC<CommandPromptBoxProps> = ({
 }) => {
   const [micModeActive, setMicModeActive] = useState(false);
   const [isTranscribing, setIsTranscribing] = useState(false);
-  const [micBehavior, setMicBehavior] = useState<"insert" | "autorun">("insert");
+  const [micBehavior, setMicBehavior] = useState<"insert" | "autorun">("autorun");
   const [interimTranscript, setInterimTranscript] = useState("");
   const [micError, setMicError] = useState<string | null>(null);
   const [audioBars, setAudioBars] = useState<number[]>([22, 36, 48, 30, 20]);
@@ -120,7 +121,30 @@ export const CommandPromptBox: React.FC<CommandPromptBoxProps> = ({
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
   const rafMeterRef = useRef<number | null>(null);
+  const speechPulseIntervalRef = useRef<number | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
+
+  // Always read latest state/callbacks inside async SpeechRecognition/MediaRecorder handlers
+  const micBehaviorRef = useRef(micBehavior);
+  const questionInputRef = useRef(questionInput);
+  const onRunQuestionRef = useRef(onRunQuestion);
+  const onQuestionInputChangeRef = useRef(onQuestionInputChange);
+
+  useEffect(() => {
+    micBehaviorRef.current = micBehavior;
+  }, [micBehavior]);
+
+  useEffect(() => {
+    questionInputRef.current = questionInput;
+  }, [questionInput]);
+
+  useEffect(() => {
+    onRunQuestionRef.current = onRunQuestion;
+  }, [onRunQuestion]);
+
+  useEffect(() => {
+    onQuestionInputChangeRef.current = onQuestionInputChange;
+  }, [onQuestionInputChange]);
 
   // Keep external ref synced for global `/` and `Cmd+K` shortcut
   useEffect(() => {
@@ -142,6 +166,9 @@ export const CommandPromptBox: React.FC<CommandPromptBoxProps> = ({
   useEffect(() => {
     return () => {
       if (rafMeterRef.current) cancelAnimationFrame(rafMeterRef.current);
+      if (speechPulseIntervalRef.current) {
+        window.clearInterval(speechPulseIntervalRef.current);
+      }
       recognitionRef.current?.stop();
       mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
       void audioCtxRef.current?.close();
@@ -153,11 +180,30 @@ export const CommandPromptBox: React.FC<CommandPromptBoxProps> = ({
       cancelAnimationFrame(rafMeterRef.current);
       rafMeterRef.current = null;
     }
+    if (speechPulseIntervalRef.current) {
+      window.clearInterval(speechPulseIntervalRef.current);
+      speechPulseIntervalRef.current = null;
+    }
     if (audioCtxRef.current) {
       void audioCtxRef.current.close();
       audioCtxRef.current = null;
     }
     setAudioBars([20, 32, 42, 28, 18]);
+  };
+
+  const startFallbackBarAnimation = () => {
+    if (speechPulseIntervalRef.current) {
+      window.clearInterval(speechPulseIntervalRef.current);
+    }
+    speechPulseIntervalRef.current = window.setInterval(() => {
+      setAudioBars([
+        22 + Math.round(Math.random() * 56),
+        30 + Math.round(Math.random() * 68),
+        36 + Math.round(Math.random() * 64),
+        28 + Math.round(Math.random() * 62),
+        20 + Math.round(Math.random() * 52),
+      ]);
+    }, 140);
   };
 
   const startLiveAudioMeter = (stream: MediaStream) => {
@@ -166,7 +212,10 @@ export const CommandPromptBox: React.FC<CommandPromptBoxProps> = ({
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext })
           .webkitAudioContext;
-      if (!AudioCtx) return;
+      if (!AudioCtx) {
+        startFallbackBarAnimation();
+        return;
+      }
       const ctx = new AudioCtx();
       audioCtxRef.current = ctx;
       const source = ctx.createMediaStreamSource(stream);
@@ -186,7 +235,7 @@ export const CommandPromptBox: React.FC<CommandPromptBoxProps> = ({
       };
       tick();
     } catch {
-      // Fallback subtle meter animation if AudioContext unavailable
+      startFallbackBarAnimation();
     }
   };
 
@@ -194,13 +243,14 @@ export const CommandPromptBox: React.FC<CommandPromptBoxProps> = ({
     const clean = spoken.trim();
     if (!clean) return;
 
-    if (micBehavior === "autorun") {
-      onQuestionInputChange(clean);
-      onRunQuestion(clean);
+    if (micBehaviorRef.current === "autorun") {
+      onQuestionInputChangeRef.current(clean);
+      onRunQuestionRef.current(clean);
     } else {
-      const prefix = questionInput.trim() ? `${questionInput.trim()} ` : "";
+      const existing = questionInputRef.current.trim();
+      const prefix = existing ? `${existing} ` : "";
       const nextText = `${prefix}${clean}`;
-      onQuestionInputChange(nextText);
+      onQuestionInputChangeRef.current(nextText);
       setTimeout(() => {
         textareaRef.current?.focus();
       }, 40);
@@ -245,7 +295,7 @@ export const CommandPromptBox: React.FC<CommandPromptBoxProps> = ({
 
         const blob = new Blob(audioChunksRef.current, { type: mimeType });
         if (blob.size < 400) {
-          setMicError("No speech detected. Hold or speak clearly while Mic Mode is active.");
+          setMicError("No speech detected. Speak clearly while Mic Mode is active.");
           return;
         }
 
@@ -262,7 +312,10 @@ export const CommandPromptBox: React.FC<CommandPromptBoxProps> = ({
             reader.readAsDataURL(blob);
           });
 
-          const response = await fetch("/api/ai/transcribe", {
+          const { res: response, payload } = await safeFetchJson<{
+            transcript?: string;
+            error?: string;
+          }>("/api/ai/transcribe", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -271,7 +324,6 @@ export const CommandPromptBox: React.FC<CommandPromptBoxProps> = ({
               preferredLanguage,
             }),
           });
-          const payload = await response.json();
           if (!response.ok) {
             throw new Error(payload?.error || "Voice transcription failed.");
           }
@@ -327,8 +379,6 @@ export const CommandPromptBox: React.FC<CommandPromptBoxProps> = ({
       return;
     }
 
-    // Prefer MediaRecorder + Gemini transcription if user selected Auto/Non-English or SpeechRecognition is missing;
-    // when native SpeechRecognition is available, try live streaming first and fall back to MediaRecorder seamlessly.
     const w = window as unknown as {
       SpeechRecognition?: new () => SpeechRecognitionInstance;
       webkitSpeechRecognition?: new () => SpeechRecognitionInstance;
@@ -341,43 +391,33 @@ export const CommandPromptBox: React.FC<CommandPromptBoxProps> = ({
     }
 
     try {
-      // Also request mic stream briefly for real-time audio meter if allowed
-      if (navigator.mediaDevices?.getUserMedia) {
-        navigator.mediaDevices
-          .getUserMedia({ audio: true })
-          .then((stream) => {
-            mediaStreamRef.current = stream;
-            startLiveAudioMeter(stream);
-          })
-          .catch(() => {
-            // Non-fatal; SpeechRecognition can still operate
-          });
-      }
-
       const recognition = new SpeechCtor();
       recognition.lang = SPEECH_LOCALE_MAP[preferredLanguage] || "en-US";
       recognition.interimResults = true;
       recognition.continuous = false;
       recognition.maxAlternatives = 1;
 
-      let finalText = "";
+      let latestFullTranscript = "";
+      let handledFallback = false;
+
       recognition.onresult = (event) => {
-        let interim = "";
-        for (let i = event.resultIndex; i < event.results.length; i += 1) {
+        let finalPart = "";
+        let interimPart = "";
+        for (let i = 0; i < event.results.length; i += 1) {
           const chunk = event.results[i][0]?.transcript || "";
           if (event.results[i].isFinal) {
-            finalText += `${chunk} `;
+            finalPart += `${chunk} `;
           } else {
-            interim += chunk;
+            interimPart += chunk;
           }
         }
-        setInterimTranscript(interim.trim());
+        const combined = `${finalPart}${interimPart}`.trim();
+        latestFullTranscript = combined;
+        setInterimTranscript(combined);
       };
 
       recognition.onerror = (ev) => {
         stopAudioMeter();
-        mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
-        mediaStreamRef.current = null;
         recognitionRef.current = null;
         setMicModeActive(false);
         setInterimTranscript("");
@@ -385,14 +425,17 @@ export const CommandPromptBox: React.FC<CommandPromptBoxProps> = ({
         if (
           ev?.error === "network" ||
           ev?.error === "service-not-allowed" ||
-          ev?.error === "language-not-supported"
+          ev?.error === "language-not-supported" ||
+          ev?.error === "audio-capture"
         ) {
-          // Seamless fallback to Gemini audio transcription
+          handledFallback = true;
           void startMediaRecorderFlow();
         } else if (ev?.error === "not-allowed") {
           setMicError(
             "Microphone permission was denied. Allow mic access in browser settings to speak queries."
           );
+        } else if (ev?.error === "no-speech") {
+          setMicError("No speech heard. Click Mic Mode and speak your question clearly.");
         } else if (ev?.error !== "aborted") {
           setMicError("Could not capture speech clearly. Please try again.");
         }
@@ -400,20 +443,20 @@ export const CommandPromptBox: React.FC<CommandPromptBoxProps> = ({
 
       recognition.onend = () => {
         stopAudioMeter();
-        mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
-        mediaStreamRef.current = null;
         recognitionRef.current = null;
         setMicModeActive(false);
         setInterimTranscript("");
-        if (finalText.trim()) {
-          applySpokenText(finalText);
+        if (!handledFallback && latestFullTranscript.trim()) {
+          applySpokenText(latestFullTranscript);
         }
       };
 
       recognitionRef.current = recognition;
       setMicModeActive(true);
+      startFallbackBarAnimation();
       recognition.start();
     } catch {
+      stopAudioMeter();
       await startMediaRecorderFlow();
     }
   };
