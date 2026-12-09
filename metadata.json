@@ -1,0 +1,6 @@
+{
+  "name": "DataLens BI",
+  "description": "Ask questions in plain English or any language on uploaded CSV and Excel datasets to generate instant SQL queries, interactive charts, KPIs, and AI insights without knowing SQL.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
